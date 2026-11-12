@@ -29,5 +29,9 @@ htmlcov/
 # PyCharm
 # ==========================================
 .idea/
+*.iml
+# Python cache
+__pycache__/
+*.pyc
 *.iws
 out/
