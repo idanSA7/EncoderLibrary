@@ -1,5 +1,5 @@
 import numpy as np
-from app.core.config import DEFAULT_KRIGING_CONFIG
+from app.core.kriging.config import DEFAULT_KRIGING_CONFIG
 
 VARIOGRAM_LINEAR_COEFF = 1.5
 VARIOGRAM_CUBIC_COEFF = 0.5

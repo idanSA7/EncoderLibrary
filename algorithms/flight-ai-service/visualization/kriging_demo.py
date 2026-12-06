@@ -1,7 +1,7 @@
 import sys
 from pathlib import Path
 
-# הוספת תיקיית השורש של הפרויקט ל-sys.path כדי שהייבוא של app יעבוד מכל מקום
+# הוספת תיקיית השורש של השירות ל-sys.path כדי שהייבוא של app יעבוד מכל מקום
 project_root = Path(__file__).resolve().parent.parent
 if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
@@ -11,7 +11,7 @@ import matplotlib.pyplot as plt
 from matplotlib.animation import FuncAnimation
 
 from app.core.kriging.interpolator import OrdinaryKriging
-from app.core.config import KrigingConfig
+from app.core.kriging.config import KrigingConfig
 
 # יצירת קונפיגורציה ייעודית למפה (טווח השפעה a=35.0)
 demo_config = KrigingConfig(default_range_a=35.0, default_sill_c=1.0)
