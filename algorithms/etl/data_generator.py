@@ -115,7 +115,7 @@ class NasaDataProcessor:
         })
 
         features_df = features_df.dropna()
-        return features_df[features_df['fuel_flow'] > FilterThresholds.MIN_VALID_FUEL_FLOW_KG_S]
+        return features_df[features_df['fuel_flow'] > FilterThresholds.MIN_VALID_FUEL_FLOW_KG_S] #check
 
     def _process_mat_entry(self, archive: zipfile.ZipFile, mat_filename: str) -> pd.DataFrame | None:
         """Loads, aligns, and extracts features for a single .mat flight file inside an archive."""
