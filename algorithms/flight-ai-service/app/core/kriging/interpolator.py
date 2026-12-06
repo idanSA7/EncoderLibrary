@@ -1,8 +1,6 @@
 import numpy as np
 from app.core.kriging import math as kriging
-from app.core.config import KrigingConfig, DEFAULT_KRIGING_CONFIG
-
-
+from app.core.kriging.config import KrigingConfig, DEFAULT_KRIGING_CONFIG
 class OrdinaryKriging:
     def __init__(self, config: KrigingConfig = DEFAULT_KRIGING_CONFIG):
         self.config = config
