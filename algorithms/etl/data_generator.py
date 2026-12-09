@@ -12,6 +12,7 @@ from etl_config import (
     FilterThresholds,
     PhysicsConstants,
     REQUIRED_SENSORS,
+    SAMPLING_RATES_HZ,
 )
 
 
@@ -115,7 +116,7 @@ class NasaDataProcessor:
         })
 
         features_df = features_df.dropna()
-        return features_df[features_df['fuel_flow'] > FilterThresholds.MIN_VALID_FUEL_FLOW_KG_S] #check
+        return features_df[features_df['fuel_flow'] > FilterThresholds.MIN_VALID_FUEL_FLOW_KG_S]
 
     def _process_mat_entry(self, archive: zipfile.ZipFile, mat_filename: str) -> pd.DataFrame | None:
         """Loads, aligns, and extracts features for a single .mat flight file inside an archive."""
@@ -155,7 +156,7 @@ class NasaDataProcessor:
         return valid_flights, skipped_count
 
     def process_all_flights(self, output_filename: str = DEFAULT_OUTPUT_FILENAME) -> None:
-        """Processes all ZIP archives in raw_data_dir and saves a single Parquet dataset."""
+        """Processes all ZIP archives in raw_data_dir and saves a single 1Hz Parquet dataset."""
         zip_files = sorted(self.raw_data_dir.glob("*.zip"))
         if not zip_files:
             print(f"No .zip files found in {self.raw_data_dir}")
@@ -180,6 +181,55 @@ class NasaDataProcessor:
         self._print_summary(len(all_flights), total_skipped, final_df, output_path)
 
     @staticmethod
+    def resample_dataset(df_1hz: pd.DataFrame, target_hz: float) -> pd.DataFrame:
+        """Downsamples a 1Hz processed DataFrame per flight into fixed time windows."""
+        if target_hz >= 1.0:
+            return df_1hz.copy()
+
+        window_sec = int(round(1.0 / target_hz))
+        bucket = df_1hz.groupby('flight_id', sort=False).cumcount() // window_sec
+        feature_cols = [c for c in df_1hz.columns if c != 'flight_id']
+
+        resampled = (
+            df_1hz.groupby(['flight_id', bucket], sort=False)[feature_cols]
+            .mean()
+            .reset_index(level=0)
+            .reset_index(drop=True)
+        )
+        return resampled[df_1hz.columns]
+
+    def generate_multi_hz_datasets(
+        self,
+        rates_hz: tuple[float, ...] = SAMPLING_RATES_HZ,
+        reuse_existing_1hz: bool = True,
+    ) -> dict[float, Path]:
+        """Builds (or loads) the 1Hz base dataset once and exports downsampled Parquet tables."""
+        base_path = self.output_dir / DEFAULT_OUTPUT_FILENAME
+        if not (reuse_existing_1hz and base_path.exists()):
+            self.process_all_flights(DEFAULT_OUTPUT_FILENAME)
+
+        if not base_path.exists():
+            return {}
+
+        df_1hz = pd.read_parquet(base_path)
+        stem = Path(DEFAULT_OUTPUT_FILENAME).stem
+        output_paths: dict[float, Path] = {}
+
+        for hz in rates_hz:
+            if hz == 1.0:
+                output_paths[hz] = base_path
+                print(f"[1.0Hz] Using base dataset: {base_path.name} ({len(df_1hz):,} rows)")
+                continue
+
+            out_path = self.output_dir / f"{stem}_{hz:g}hz.parquet"
+            df_hz = self.resample_dataset(df_1hz, hz)
+            df_hz.to_parquet(out_path, index=False)
+            output_paths[hz] = out_path
+            print(f"[{hz:g}Hz] Saved {out_path.name} ({len(df_hz):,} rows)")
+
+        return output_paths
+
+    @staticmethod
     def _print_summary(valid_count: int, skipped_count: int, df: pd.DataFrame, output_path: Path) -> None:
         print("\nETL Complete!")
         print(f"Valid flights processed: {valid_count} | Skipped: {skipped_count}")
@@ -191,4 +241,4 @@ class NasaDataProcessor:
 
 if __name__ == "__main__":
     processor = NasaDataProcessor()
-    processor.process_all_flights()
+    processor.generate_multi_hz_datasets()
