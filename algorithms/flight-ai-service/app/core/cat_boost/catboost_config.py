@@ -20,6 +20,7 @@ class TrainingConfig:
     TEST_SIZE: float = 0.2
     SPLIT_RANDOM_STATE: int = 42
     MIN_PREDICTED_FUEL_COST: float = 0.0
+    SAMPLING_RATE_HZ: float = 0.1
 
 
 # Enforces consistent feature ordering between training and A* pathfinding
@@ -34,5 +35,5 @@ FEATURE_COLUMNS: tuple[str, ...] = (
     "alt",
 )
 
-DEFAULT_DATASET_RELATIVE_PATH: Path = Path("data") / "processed" / "nasa_training_data.parquet"
+DEFAULT_DATASET_RELATIVE_PATH: Path = Path("data") / "processed" / "nasa_training_data_0.1hz.parquet"
 DEFAULT_MODEL_RELATIVE_PATH: Path = Path("models") / "catboost_model.cbm"

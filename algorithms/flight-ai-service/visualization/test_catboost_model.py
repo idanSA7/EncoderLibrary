@@ -89,6 +89,7 @@ def test_full_flight_total_fuel(model: VortexCatBoostModel, test_df: pd.DataFram
     print("\n=== 2. Full-Flight Cumulative Fuel Error (Unseen Flights) ===")
     group_col = TrainingConfig.GROUP_COLUMN
     target_col = TrainingConfig.TARGET_COLUMN
+    dt_sec = 1.0 / TrainingConfig.SAMPLING_RATE_HZ  # 10.0s ב-0.1Hz | 1.0s ב-1Hz
 
     test_eval = test_df.copy()
     test_eval["pred_fuel"] = model.predict_cost(test_eval)
@@ -98,6 +99,10 @@ def test_full_flight_total_fuel(model: VortexCatBoostModel, test_df: pd.DataFram
         pred_kg=("pred_fuel", "sum"),
         duration_sec=(target_col, "count"),
     )
+    flight_summary["actual_kg"] *= dt_sec
+    flight_summary["pred_kg"] *= dt_sec
+    flight_summary["duration_sec"] *= dt_sec
+
     flight_summary["abs_pct_error"] = (
         (flight_summary["pred_kg"] - flight_summary["actual_kg"]).abs()
         / flight_summary["actual_kg"]
@@ -298,9 +303,6 @@ def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
 
 # ==============================================================================
 # מנוע חישוב צריכת דלק למסלול 2 נקודות (מפוצל אוטומטית לטיפוס / שיוט / הנמכה)
-# איך זה עובד: מקבל נקודת מוצא (A) ונקודת יעד (B), מחלק את הקו ביניהן ל-3
-#              שלבי טיסה פיזיקליים (אדום=טיפוס, צהוב=שיוט, ירוק=הנמכה), מריץ
-#              את CatBoost על כל שלב ומעדכן את משקל המטוס לאחר שריפת הדלק.
 # ==============================================================================
 def calculate_two_point_route(
     model: VortexCatBoostModel,
