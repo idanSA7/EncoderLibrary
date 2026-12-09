@@ -36,3 +36,4 @@ REQUIRED_SENSORS: tuple[str, ...] = (
 )
 
 DEFAULT_OUTPUT_FILENAME: str = "nasa_training_data.parquet"
+SAMPLING_RATES_HZ: tuple[float, ...] = (1.0, 0.5, 0.2, 0.1)
