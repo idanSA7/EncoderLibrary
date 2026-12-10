@@ -1,20 +1,43 @@
+# ==========================================
+# .NET / Visual Studio
+# ==========================================
 .vs/
 bin/
 obj/
 *.csproj.user
-EncoderTests/
-*.csproj.user
 *.user
-# PyCharm settings
-.idea/
-*.iml
-# Python & virtual environments
+EncoderTests/
+
+# ==========================================
+# Python Environments & Cache
+# ==========================================
 __pycache__/
 *.py[cod]
-.venv/
-venv/
+*$py.class
 
-# Raw datasets & large binary outputs
+venv/
+.venv/
+env/
+ENV/
+
+.pytest_cache/
+.coverage
+htmlcov/
+
+# ==========================================
+# PyCharm / JetBrains
+# ==========================================
+.idea/
+*.iml
+*.iws
+out/
+
+# ==========================================
+# ML, Data & Models
+# ==========================================
 algorithms/data/raw/
+algorithms/data/processed/
+catboost_info/
 *.zip
 *.parquet
+*.cbm

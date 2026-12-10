@@ -12,6 +12,7 @@ from etl_config import (
     FilterThresholds,
     PhysicsConstants,
     REQUIRED_SENSORS,
+    TARGET_SAMPLING_RATE_HZ,
 )
 
 
@@ -117,6 +118,24 @@ class NasaDataProcessor:
         features_df = features_df.dropna()
         return features_df[features_df['fuel_flow'] > FilterThresholds.MIN_VALID_FUEL_FLOW_KG_S]
 
+    @staticmethod
+    def resample_dataset(df_1hz: pd.DataFrame, target_hz: float) -> pd.DataFrame:
+        """Downsamples a 1Hz processed DataFrame per flight into fixed time windows."""
+        if target_hz >= 1.0:
+            return df_1hz.copy()
+
+        window_sec = int(round(1.0 / target_hz))
+        bucket = df_1hz.groupby('flight_id', sort=False).cumcount() // window_sec
+        feature_cols = [c for c in df_1hz.columns if c != 'flight_id']
+
+        resampled = (
+            df_1hz.groupby(['flight_id', bucket], sort=False)[feature_cols]
+            .mean()
+            .reset_index(level=0)
+            .reset_index(drop=True)
+        )
+        return resampled[df_1hz.columns]
+
     def _process_mat_entry(self, archive: zipfile.ZipFile, mat_filename: str) -> pd.DataFrame | None:
         """Loads, aligns, and extracts features for a single .mat flight file inside an archive."""
         flight_id = Path(mat_filename).stem
@@ -154,8 +173,12 @@ class NasaDataProcessor:
 
         return valid_flights, skipped_count
 
-    def process_all_flights(self, output_filename: str = DEFAULT_OUTPUT_FILENAME) -> None:
-        """Processes all ZIP archives in raw_data_dir and saves a single Parquet dataset."""
+    def process_all_flights(
+        self,
+        output_filename: str = DEFAULT_OUTPUT_FILENAME,
+        target_hz: float = TARGET_SAMPLING_RATE_HZ,
+    ) -> None:
+        """Processes all ZIP archives, aligns sensors at 1Hz, and saves downsampled Parquet output."""
         zip_files = sorted(self.raw_data_dir.glob("*.zip"))
         if not zip_files:
             print(f"No .zip files found in {self.raw_data_dir}")
@@ -173,17 +196,26 @@ class NasaDataProcessor:
             print("No valid flight data extracted.")
             return
 
-        final_df = pd.concat(all_flights, ignore_index=True)
+        final_df_1hz = pd.concat(all_flights, ignore_index=True)
+        final_df = self.resample_dataset(final_df_1hz, target_hz)
+
         output_path = self.output_dir / output_filename
         final_df.to_parquet(output_path, index=False)
 
-        self._print_summary(len(all_flights), total_skipped, final_df, output_path)
+        self._print_summary(len(all_flights), total_skipped, final_df, output_path, target_hz)
 
     @staticmethod
-    def _print_summary(valid_count: int, skipped_count: int, df: pd.DataFrame, output_path: Path) -> None:
+    def _print_summary(
+        valid_count: int,
+        skipped_count: int,
+        df: pd.DataFrame,
+        output_path: Path,
+        target_hz: float,
+    ) -> None:
+        window_sec = int(round(1.0 / target_hz))
         print("\nETL Complete!")
         print(f"Valid flights processed: {valid_count} | Skipped: {skipped_count}")
-        print(f"Total training rows (seconds): {len(df):,}")
+        print(f"Total training rows ({window_sec}s windows @ {target_hz:g}Hz): {len(df):,}")
         print(f"Saved to: {output_path}")
         print("\nPreview:")
         print(df.head())
