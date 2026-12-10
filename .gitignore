@@ -5,9 +5,8 @@
 bin/
 obj/
 *.csproj.user
-EncoderTests/
 *.user
-*.iml
+EncoderTests/
 
 # ==========================================
 # Python Environments & Cache
@@ -26,8 +25,19 @@ ENV/
 htmlcov/
 
 # ==========================================
-# PyCharm
+# PyCharm / JetBrains
 # ==========================================
 .idea/
+*.iml
 *.iws
 out/
+
+# ==========================================
+# ML, Data & Models
+# ==========================================
+algorithms/data/raw/
+algorithms/data/processed/
+catboost_info/
+*.zip
+*.parquet
+*.cbm
