@@ -15,6 +15,8 @@ from etl_config import (
     TARGET_SAMPLING_RATE_HZ,
 )
 
+BENCHMARK_RATES_HZ: tuple[float, ...] = (0.1, 0.2, 0.5, 1.0, 2.0, 5.0)
+
 
 class NasaDataProcessor:
     def __init__(self, raw_data_dir: str | None = None, output_dir: str | None = None):
@@ -120,21 +122,30 @@ class NasaDataProcessor:
 
     @staticmethod
     def resample_dataset(df_1hz: pd.DataFrame, target_hz: float) -> pd.DataFrame:
-        """Downsamples a 1Hz processed DataFrame per flight into fixed time windows."""
-        if target_hz >= 1.0:
+        """Resamples a 1Hz processed DataFrame per flight to rates below, equal to, or above 1Hz."""
+        if target_hz <= 0:
+            raise ValueError(f"target_hz must be positive, got {target_hz}")
+        if np.isclose(target_hz, 1.0):
             return df_1hz.copy()
 
-        window_sec = int(round(1.0 / target_hz))
-        bucket = df_1hz.groupby('flight_id', sort=False).cumcount() // window_sec
-        feature_cols = [c for c in df_1hz.columns if c != 'flight_id']
+        # תדרים נמוכים מ-1Hz: כיווץ חלונות זמן (למשל 0.1Hz -> חלון של 10 שניות)
+        if target_hz < 1.0:
+            window_sec = int(round(1.0 / target_hz))
+            bucket = df_1hz.groupby('flight_id', sort=False).cumcount() // window_sec
+            feature_cols = [c for c in df_1hz.columns if c != 'flight_id']
 
-        resampled = (
-            df_1hz.groupby(['flight_id', bucket], sort=False)[feature_cols]
-            .mean()
-            .reset_index(level=0)
-            .reset_index(drop=True)
-        )
-        return resampled[df_1hz.columns]
+            resampled = (
+                df_1hz.groupby(['flight_id', bucket], sort=False)[feature_cols]
+                .mean()
+                .reset_index(level=0)
+                .reset_index(drop=True)
+            )
+            return resampled[df_1hz.columns]
+
+        # תדרים גבוהים מ-1Hz: הרחבה לפי מכפיל דגימה לכל שורת 1Hz (למשל 2Hz -> x2, 5Hz -> x5)
+        repeat_factor = int(round(target_hz))
+        expanded = df_1hz.loc[df_1hz.index.repeat(repeat_factor)].reset_index(drop=True)
+        return expanded[df_1hz.columns]
 
     def _process_mat_entry(self, archive: zipfile.ZipFile, mat_filename: str) -> pd.DataFrame | None:
         """Loads, aligns, and extracts features for a single .mat flight file inside an archive."""
@@ -173,16 +184,11 @@ class NasaDataProcessor:
 
         return valid_flights, skipped_count
 
-    def process_all_flights(
-        self,
-        output_filename: str = DEFAULT_OUTPUT_FILENAME,
-        target_hz: float = TARGET_SAMPLING_RATE_HZ,
-    ) -> None:
-        """Processes all ZIP archives, aligns sensors at 1Hz, and saves downsampled Parquet output."""
+    def _extract_1hz_dataset(self) -> tuple[pd.DataFrame | None, int, int]:
         zip_files = sorted(self.raw_data_dir.glob("*.zip"))
         if not zip_files:
             print(f"No .zip files found in {self.raw_data_dir}")
-            return
+            return None, 0, 0
 
         all_flights: list[pd.DataFrame] = []
         total_skipped = 0
@@ -194,15 +200,48 @@ class NasaDataProcessor:
 
         if not all_flights:
             print("No valid flight data extracted.")
-            return
+            return None, 0, total_skipped
 
         final_df_1hz = pd.concat(all_flights, ignore_index=True)
-        final_df = self.resample_dataset(final_df_1hz, target_hz)
+        return final_df_1hz, len(all_flights), total_skipped
 
+    def process_all_flights(
+        self,
+        output_filename: str = DEFAULT_OUTPUT_FILENAME,
+        target_hz: float = TARGET_SAMPLING_RATE_HZ,
+    ) -> None:
+        """Processes all ZIP archives, aligns sensors at 1Hz, and saves Parquet output at target_hz."""
+        final_df_1hz, valid_count, total_skipped = self._extract_1hz_dataset()
+        if final_df_1hz is None:
+            return
+
+        final_df = self.resample_dataset(final_df_1hz, target_hz)
         output_path = self.output_dir / output_filename
         final_df.to_parquet(output_path, index=False)
 
-        self._print_summary(len(all_flights), total_skipped, final_df, output_path, target_hz)
+        self._print_summary(valid_count, total_skipped, final_df, output_path, target_hz)
+
+    def generate_multi_hz_datasets(
+        self,
+        rates_hz: tuple[float, ...] = BENCHMARK_RATES_HZ,
+        base_stem: str = "nasa_training_data",
+    ) -> dict[float, Path]:
+        """Builds 1Hz base once and exports Parquet tables across rates below, at, and above 1Hz."""
+        df_1hz, valid_count, total_skipped = self._extract_1hz_dataset()
+        if df_1hz is None:
+            return {}
+
+        saved_paths: dict[float, Path] = {}
+        for hz in rates_hz:
+            df_hz = self.resample_dataset(df_1hz, hz)
+            filename = f"{base_stem}.parquet" if np.isclose(hz, 1.0) else f"{base_stem}_{hz:g}hz.parquet"
+            out_path = self.output_dir / filename
+            df_hz.to_parquet(out_path, index=False)
+            saved_paths[hz] = out_path
+            print(f"[{hz:g}Hz] rows: {len(df_hz):,} -> {out_path.name}")
+
+        print(f"\nDone generating {len(saved_paths)} datasets (valid flights: {valid_count}, skipped: {total_skipped}).")
+        return saved_paths
 
     @staticmethod
     def _print_summary(
@@ -212,10 +251,14 @@ class NasaDataProcessor:
         output_path: Path,
         target_hz: float,
     ) -> None:
-        window_sec = int(round(1.0 / target_hz))
+        if target_hz < 1.0:
+            cadence_desc = f"{int(round(1.0 / target_hz))}s windows @ {target_hz:g}Hz"
+        else:
+            cadence_desc = f"{1.0 / target_hz:g}s step @ {target_hz:g}Hz"
+
         print("\nETL Complete!")
         print(f"Valid flights processed: {valid_count} | Skipped: {skipped_count}")
-        print(f"Total training rows ({window_sec}s windows @ {target_hz:g}Hz): {len(df):,}")
+        print(f"Total training rows ({cadence_desc}): {len(df):,}")
         print(f"Saved to: {output_path}")
         print("\nPreview:")
         print(df.head())
@@ -223,4 +266,4 @@ class NasaDataProcessor:
 
 if __name__ == "__main__":
     processor = NasaDataProcessor()
-    processor.process_all_flights()
+    processor.generate_multi_hz_datasets((0.1, 0.2, 0.5, 1.0, 2.0, 5.0))
