@@ -28,7 +28,7 @@ def run_training_pipeline() -> None:
     data_path = algorithms_root / DEFAULT_DATASET_RELATIVE_PATH
     model_output_path = algorithms_root / DEFAULT_MODEL_RELATIVE_PATH
 
-    print(f"Loading dataset from: {data_path}")
+    print(f"Loading dataset ({TrainingConfig.SAMPLING_RATE_HZ:g}Hz) from: {data_path}")
     df = pd.read_parquet(data_path)
 
     train_df, test_df = split_flights_train_test(df)

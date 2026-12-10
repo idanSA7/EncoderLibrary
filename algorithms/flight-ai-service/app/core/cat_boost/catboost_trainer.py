@@ -30,6 +30,7 @@ class VortexCatBoostModel:
             random_seed=self.params.RANDOM_SEED,
             # Logs training and validation loss metrics every N iterations
             verbose=self.params.VERBOSE_STEP,
+            monotone_constraints={"delta_alt": 1, "gross_weight": 1},
         )
 
     def train_model(
