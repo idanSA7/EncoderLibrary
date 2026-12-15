@@ -10,11 +10,26 @@ class FlightMeanShiftClusterer:
         self.model = MeanShift(bandwidth=self.config.bandwidth, bin_seeding=True)
 
     def fit_predict(self, data: np.ndarray) -> np.ndarray:
-        if data.size == 0:
-            return np.array([])
+        """Fits MeanShift on scaled features and returns cluster label per input row."""
+        arr = self._prepare_input(data)
+        if arr.shape[0] == 0:
+            n_cols = arr.shape[1] if arr.ndim == 2 else 0
+            self.last_scaled_data = np.empty((0, n_cols), dtype=np.float64)
+            self.scaled_cluster_centers_ = np.empty((0, n_cols), dtype=np.float64)
+            self.cluster_centers_ = np.empty((0, n_cols), dtype=np.float64)
+            return np.array([], dtype=int)
 
-        scaled_data = self.scaler.fit_transform(data)
-        self.model.fit(scaled_data)
-        scaled_centers = self.model.cluster_centers_
+        scaled_data = self.scaler.fit_transform(arr)
+        self.last_scaled_data = scaled_data
 
-        return self.scaler.inverse_transform(scaled_centers)
+        bandwidth = self.config.bandwidth
+        if bandwidth is None:
+            bandwidth = estimate_bandwidth(scaled_data, n_samples=min(1000, len(scaled_data)))
+            if not bandwidth or bandwidth <= 0:
+                bandwidth = 1.0
+
+        self.model = MeanShift(bandwidth=bandwidth, bin_seeding=True)
+        labels = self.model.fit_predict(scaled_data)
+        self.scaled_cluster_centers_ = self.model.cluster_centers_
+        self.cluster_centers_ = self.scaler.inverse_transform(self.scaled_cluster_centers_)
+        return labels
