@@ -31,11 +31,13 @@ htmlcov/
 .idea/
 *.iws
 out/
+
 # ==========================================
-# ML Models & Large Datasets
+# ML Models, Training Logs & Large Datasets
 # ==========================================
 *.cbm
 *.parquet
 *.zip
+catboost_info/
 algorithms/data/raw/
 algorithms/data/processed/
