@@ -1,13 +1,26 @@
 import numpy as np
-from sklearn.cluster import MeanShift
+from sklearn.cluster import MeanShift, estimate_bandwidth
 from sklearn.preprocessing import StandardScaler
-from app.core.mean_shift.config import MeanShiftConfig, DEFAULT_MEAN_SHIFT_CONFIG
+
+from app.core.mean_shift.config import DEFAULT_MEAN_SHIFT_CONFIG, MeanShiftConfig
+
 
 class FlightMeanShiftClusterer:
     def __init__(self, config: MeanShiftConfig = DEFAULT_MEAN_SHIFT_CONFIG):
         self.config = config
-        self.scaler = StandardScaler()  # <-- השורה שהייתה חסרה
-        self.model = MeanShift(bandwidth=self.config.bandwidth, bin_seeding=True)
+        self.scaler = StandardScaler()
+        bw = 1.0 if self.config.bandwidth is None else self.config.bandwidth
+        self.model = MeanShift(
+            bandwidth=bw,
+            max_iter=self.config.max_iterations,
+            bin_seeding=True,
+        )
+
+    def _prepare_input(self, data: np.ndarray) -> np.ndarray:
+        arr = np.asarray(data, dtype=np.float64)
+        if arr.ndim == 1:
+            arr = arr.reshape(-1, 1)
+        return arr
 
     def fit_predict(self, data: np.ndarray) -> np.ndarray:
         """Fits MeanShift on scaled features and returns cluster label per input row."""
@@ -24,11 +37,17 @@ class FlightMeanShiftClusterer:
 
         bandwidth = self.config.bandwidth
         if bandwidth is None:
-            bandwidth = estimate_bandwidth(scaled_data, n_samples=min(1000, len(scaled_data)))
+            bandwidth = estimate_bandwidth(
+                scaled_data, n_samples=min(1000, len(scaled_data))
+            )
             if not bandwidth or bandwidth <= 0:
                 bandwidth = 1.0
 
-        self.model = MeanShift(bandwidth=bandwidth, bin_seeding=True)
+        self.model = MeanShift(
+            bandwidth=bandwidth,
+            max_iter=self.config.max_iterations,
+            bin_seeding=True,
+        )
         labels = self.model.fit_predict(scaled_data)
         self.scaled_cluster_centers_ = self.model.cluster_centers_
         self.cluster_centers_ = self.scaler.inverse_transform(self.scaled_cluster_centers_)
