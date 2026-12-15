@@ -31,3 +31,11 @@ htmlcov/
 .idea/
 *.iws
 out/
+# ==========================================
+# ML Models & Large Datasets
+# ==========================================
+*.cbm
+*.parquet
+*.zip
+algorithms/data/raw/
+algorithms/data/processed/
