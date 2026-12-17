@@ -9,9 +9,9 @@ class FlightMeanShiftClusterer:
     def __init__(self, config: MeanShiftConfig = DEFAULT_MEAN_SHIFT_CONFIG):
         self.config = config
         self.scaler = StandardScaler()
-        bw = 1.0 if self.config.bandwidth is None else self.config.bandwidth
+        initial_bw = 1.0 if self.config.bandwidth is None else self.config.bandwidth
         self.model = MeanShift(
-            bandwidth=bw,
+            bandwidth=initial_bw,
             max_iter=self.config.max_iterations,
             bin_seeding=True,
         )
@@ -37,11 +37,14 @@ class FlightMeanShiftClusterer:
 
         bandwidth = self.config.bandwidth
         if bandwidth is None:
-            bandwidth = estimate_bandwidth(
-                scaled_data, n_samples=min(1000, len(scaled_data))
-            )
+            if len(scaled_data) >= 2:
+                bandwidth = estimate_bandwidth(
+                    scaled_data,
+                    quantile=0.25,
+                    n_samples=min(1000, len(scaled_data)),
+                )
             if not bandwidth or bandwidth <= 0:
-                bandwidth = 1.0
+                bandwidth = 1.5
 
         self.model = MeanShift(
             bandwidth=bandwidth,

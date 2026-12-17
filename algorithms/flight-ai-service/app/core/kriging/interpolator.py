@@ -1,6 +1,8 @@
 import numpy as np
 from app.core.kriging import math as kriging
 from app.core.kriging.config import KrigingConfig, DEFAULT_KRIGING_CONFIG
+
+
 class OrdinaryKriging:
     def __init__(self, config: KrigingConfig = DEFAULT_KRIGING_CONFIG):
         self.config = config
@@ -15,17 +17,19 @@ class OrdinaryKriging:
         return self._coords is not None and self._kriging_matrix is not None
 
     def fit(self, known_coords: np.ndarray, known_deltas: np.ndarray) -> None:
-        self._coords = known_coords
-        self._deltas = known_deltas
+        self._coords = np.asarray(known_coords, dtype=float)
+        self._deltas = np.asarray(known_deltas, dtype=float)
 
         self._sill = kriging.calculate_sill(
-            known_deltas,
-            default_sill=self.config.default_sill_c
+            self._deltas,
+            default_sill=self.config.default_sill_c,
+            config=self.config,
         )
         self._kriging_matrix = kriging.build_kriging_matrix(
-            known_coords,
+            self._coords,
             a=self.config.default_range_a,
-            c=self._sill
+            c=self._sill,
+            config=self.config,
         )
 
     def predict(self, target_coord: np.ndarray) -> tuple[float, float]:
@@ -34,9 +38,10 @@ class OrdinaryKriging:
 
         kriging_vector = kriging.build_kriging_vector(
             self._coords,
-            target_coord,
+            np.asarray(target_coord, dtype=float),
             a=self.config.default_range_a,
             c=self._sill,
+            config=self.config,
         )
 
         weights = np.linalg.solve(self._kriging_matrix, kriging_vector)
@@ -61,7 +66,6 @@ if __name__ == "__main__":
 
     model = OrdinaryKriging()
 
-    # Test 1: Predict before fit must raise RuntimeError
     try:
         model.predict(np.array([32.1, 34.9, 10.0]))
         assert False, "Expected RuntimeError when predicting before fit"
@@ -69,16 +73,13 @@ if __name__ == "__main__":
         print("--- Test 1: Unfitted Guard Check ---")
         print("Success: Predict before fit raised RuntimeError as expected.\n")
 
-    # Fit the model
     model.fit(coords, deltas)
 
-    # Test 2: Exact sample point
     pred_exact, var_exact = model.predict(coords[0])
     print("--- Test 2: Exact Sample Point ---")
     print(f"Expected: 2.0 | Predicted: {pred_exact:.4f}")
     print(f"Variance: {var_exact:.6f}\n")
 
-    # Test 3: Geometric center
     center_coord = np.array([32.2, 35.0, 10.0])
     pred_center, var_center = model.predict(center_coord)
     print("--- Test 3: Center Point ---")
@@ -87,8 +88,3 @@ if __name__ == "__main__":
 
     assert np.isclose(pred_center, 3.0, atol=0.2), "Center point prediction failed"
     print("All tests passed successfully.")
-
-
-
-
-
