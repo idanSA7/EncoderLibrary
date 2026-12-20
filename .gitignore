@@ -31,3 +31,23 @@ htmlcov/
 .idea/
 *.iws
 out/
+
+# ==========================================
+# ML Models, Training Logs & Large Datasets
+# ==========================================
+*.cbm
+*.pkl
+*.parquet
+*.zip
+catboost_info/
+algorithms/data/raw/
+algorithms/data/processed/
+
+# ==========================================
+# Flight AI Service - Local Data, Cache & Run Artifacts
+# ==========================================
+algorithms/flight-ai-service/tests/*_amdars_*.csv
+algorithms/flight-ai-service/tests/amdar_delta_clustered.csv
+algorithms/flight-ai-service/tests/amdar_sample_clean.csv
+algorithms/flight-ai-service/tests/*cache*.json
+algorithms/flight-ai-service/tests/kriging_models.pkl
