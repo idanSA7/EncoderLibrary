@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import pickle
+from typing import Any
 import numpy as np
 import pandas as pd
 
@@ -14,6 +15,10 @@ from app.core.spatial_delta.open_meteo_client import (
     MAX_FLIGHT_ALT_M,
     OpenMeteoUpperClient,
     UpperWeatherCacheStore,
+)
+from app.core.spatial_delta.uncertainty_estimator import (
+    UncertaintyConfig,
+    variance_to_uncertainty_pct,
 )
 
 
@@ -31,7 +36,7 @@ class PipelineConfig:
 
 
 class SpatialDeltaPipeline:
-    """חיבור Mean Shift, סימון חריגים ואימון Ordinary Kriging על עוגנים נקיים."""
+    """חיבור Mean Shift, סימון חריגים, אימון Ordinary Kriging והכנת פלט ל-CatBoost."""
 
     FEATURE_COLS = [
         "lat", "lon", "alt_clamped",
@@ -64,20 +69,93 @@ class SpatialDeltaPipeline:
         coords = centers[["lat", "lon", "alt_clamped"]].to_numpy(dtype=float)
         return src, centers, coords
 
-    def _save(self, df: pd.DataFrame, centers: pd.DataFrame, coords: np.ndarray, models: dict) -> None:
+    @staticmethod
+    def _estimate_ref_variances(models: dict[str, OrdinaryKriging], coords: np.ndarray) -> UncertaintyConfig:
+        """מחשב שונות ייחוס מתוך העוגנים כדי לנרמל אחוז אי-ודאות בצורה עקבית."""
+        vars_by_key: dict[str, list[float]] = {"temp": [], "u": [], "v": []}
+        for pt in coords:
+            for key in ("temp", "u", "v"):
+                _, var = models[key].predict(pt)
+                if np.isfinite(var) and var >= 0.0:
+                    vars_by_key[key].append(float(var))
+
+        def _med(vals: list[float]) -> float:
+            if not vals:
+                return 1.0
+            m = float(np.median(vals))
+            return m if m > 1e-9 else 1.0
+
+        return UncertaintyConfig(
+            ref_var_temp=_med(vars_by_key["temp"]),
+            ref_var_u=_med(vars_by_key["u"]),
+            ref_var_v=_med(vars_by_key["v"]),
+        )
+
+    def _save(
+        self,
+        df: pd.DataFrame,
+        centers: pd.DataFrame,
+        coords: np.ndarray,
+        models: dict[str, OrdinaryKriging],
+        uncertainty_cfg: UncertaintyConfig,
+    ) -> None:
         self.config.out_csv.parent.mkdir(parents=True, exist_ok=True)
         self.config.models_path.parent.mkdir(parents=True, exist_ok=True)
         df.to_csv(self.config.out_csv, index=False)
 
-        bundle = {
+        bundle: dict[str, Any] = {
             "feature_cols": self.FEATURE_COLS,
             "anchor_coords": coords,
             "cluster_centers": centers,
             **{f"kriging_{k}": v for k, v in models.items()},
+            "uncertainty_config": uncertainty_cfg.to_dict(),
             "config": self.config,
         }
         with open(self.config.models_path, "wb") as f:
             pickle.dump(bundle, f)
+
+    @staticmethod
+    def build_catboost_features(
+        bundle: dict[str, Any],
+        coords: np.ndarray,
+    ) -> pd.DataFrame:
+        """מייצר DataFrame של פיצ'רים ל-CatBoost: דלתאות חזויות + שונויות + אחוז אי-ודאות."""
+        pts = np.asarray(coords, dtype=float)
+        if pts.ndim == 1:
+            pts = pts.reshape(1, -1)
+
+        cfg_dict = bundle.get("uncertainty_config", {})
+        unc_cfg = UncertaintyConfig(
+            ref_var_temp=float(cfg_dict.get("ref_var_temp", 1.0)),
+            ref_var_u=float(cfg_dict.get("ref_var_u", 1.0)),
+            ref_var_v=float(cfg_dict.get("ref_var_v", 1.0)),
+            weight_temp=float(cfg_dict.get("weight_temp", 1.0 / 3.0)),
+            weight_u=float(cfg_dict.get("weight_u", 1.0 / 3.0)),
+            weight_v=float(cfg_dict.get("weight_v", 1.0 / 3.0)),
+            cap_pct=float(cfg_dict.get("cap_pct", 100.0)),
+        )
+
+        rows: list[dict[str, float]] = []
+        m_temp: OrdinaryKriging = bundle["kriging_temp"]
+        m_u: OrdinaryKriging = bundle["kriging_u"]
+        m_v: OrdinaryKriging = bundle["kriging_v"]
+
+        for pt in pts:
+            p_t, v_t = m_temp.predict(pt)
+            p_u, v_u = m_u.predict(pt)
+            p_v, v_v = m_v.predict(pt)
+            u_pct = float(variance_to_uncertainty_pct(v_t, v_u, v_v, unc_cfg))
+            rows.append({
+                "kriging_delta_temp_c": float(p_t),
+                "kriging_delta_u_wind": float(p_u),
+                "kriging_delta_v_wind": float(p_v),
+                "kriging_var_temp_c": float(v_t),
+                "kriging_var_u_wind": float(v_u),
+                "kriging_var_v_wind": float(v_v),
+                "uncertainty_pct": u_pct,
+            })
+
+        return pd.DataFrame(rows)
 
     def run(self) -> None:
         self.cache_store.load()
@@ -98,10 +176,22 @@ class SpatialDeltaPipeline:
             m.fit(coords, centers[col].to_numpy(dtype=float))
             models[key] = m
 
-        self._save(df_delta, centers, coords, models)
+        uncertainty_cfg = self._estimate_ref_variances(models, coords)
+        self._save(df_delta, centers, coords, models, uncertainty_cfg)
         print(f"Valid rows: {len(df_delta)} | Clean: {len(src)} | Anchors: {len(coords)}", flush=True)
 
         shifted = coords[0] + np.array([0.2, 0.2, 100.0])
-        for key, col in targets:
+        sample_df = self.build_catboost_features(
+            {
+                "kriging_temp": models["temp"],
+                "kriging_u": models["u"],
+                "kriging_v": models["v"],
+                "uncertainty_config": uncertainty_cfg.to_dict(),
+            },
+            np.vstack([coords[0], shifted]),
+        )
+        for col in targets:
+            key, delta_col = col
             pred, var = models[key].predict(shifted)
-            print(f"  {col} -> pred={pred:.4f}, var={var:.6f}", flush=True)
+            print(f"  {delta_col} -> pred={pred:.4f}, var={var:.6f}", flush=True)
+        print(f"  uncertainty_pct (anchor vs shifted): {sample_df['uncertainty_pct'].round(2).tolist()}", flush=True)
