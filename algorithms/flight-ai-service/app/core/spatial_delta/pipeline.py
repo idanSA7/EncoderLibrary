@@ -44,6 +44,7 @@ class SpatialDeltaPipeline:
         "delta_temp_c", "delta_u_wind", "delta_v_wind",
     ]
 
+    # מאתחל את כל רכיבי הפייפליין (קאש, לקוח API, טוען AMDAR, מחשב דלתא וקלאסטרינג)
     def __init__(self, config: PipelineConfig) -> None:
         self.config = config
         self.cache_store = UpperWeatherCacheStore(config.cache_path)
@@ -52,6 +53,7 @@ class SpatialDeltaPipeline:
         self.delta_calc = DeltaCalculator(self.client)
         self.clusterer = FlightMeanShiftClusterer()
 
+    # מסמן חריגים קיצוניים, מסנן אשכולות קטנים ומחשב מרכזי עוגנים וקואורדינטות ל-Kriging
     def _clean_anchors(self, df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, np.ndarray]:
         clean_mask = (
             df["delta_temp_c"].abs().le(self.config.max_abs_delta_temp_c)
@@ -59,6 +61,7 @@ class SpatialDeltaPipeline:
             & df["delta_v_wind"].abs().le(self.config.max_abs_delta_wind_ms)
         )
         df["is_outlier"] = ~clean_mask
+        # fallback לנתונים המלאים אם סינון החריגים השאיר פחות מ-2 שורות
         df_clean = df.loc[clean_mask] if clean_mask.sum() >= 2 else df
 
         counts = df_clean["cluster"].value_counts()
@@ -69,6 +72,7 @@ class SpatialDeltaPipeline:
         coords = centers[["lat", "lon", "alt_clamped"]].to_numpy(dtype=float)
         return src, centers, coords
 
+    # מחשב שונות ייחוס חציונית מתוך העוגנים כדי לנרמל אחוז אי-ודאות בצורה עקבית
     @staticmethod
     def _estimate_ref_variances(models: dict[str, OrdinaryKriging], coords: np.ndarray) -> UncertaintyConfig:
         """מחשב שונות ייחוס מתוך העוגנים כדי לנרמל אחוז אי-ודאות בצורה עקבית."""
@@ -91,6 +95,7 @@ class SpatialDeltaPipeline:
             ref_var_v=_med(vars_by_key["v"]),
         )
 
+    # שומר את ה-CSV המעובד ואת ה-bundle של המודלים והקונפיגורציה לדיסק
     def _save(
         self,
         df: pd.DataFrame,
@@ -114,6 +119,7 @@ class SpatialDeltaPipeline:
         with open(self.config.models_path, "wb") as f:
             pickle.dump(bundle, f)
 
+    # בונה DataFrame של פיצ'רי Kriging ואי-ודאות עבור נקודות יעד לשימוש ב-CatBoost
     @staticmethod
     def build_catboost_features(
         bundle: dict[str, Any],
@@ -157,6 +163,7 @@ class SpatialDeltaPipeline:
 
         return pd.DataFrame(rows)
 
+    # מריץ מקצה לקצה את הטעינה, הדלתא, Mean Shift, אימון Kriging, השמירה ובדיקת סניטי
     def run(self) -> None:
         self.cache_store.load()
         df_raw = self.loader.load(self.config.amdar_csv, nrows=self.config.nrows)
@@ -171,6 +178,7 @@ class SpatialDeltaPipeline:
 
         targets = [("temp", "delta_temp_c"), ("u", "delta_u_wind"), ("v", "delta_v_wind")]
         models: dict[str, OrdinaryKriging] = {}
+        # מאמן מודל Kriging נפרד לכל יעד דלתא (טמפרטורה, u, v)
         for key, col in targets:
             m = OrdinaryKriging()
             m.fit(coords, centers[col].to_numpy(dtype=float))
@@ -180,6 +188,7 @@ class SpatialDeltaPipeline:
         self._save(df_delta, centers, coords, models, uncertainty_cfg)
         print(f"Valid rows: {len(df_delta)} | Clean: {len(src)} | Anchors: {len(coords)}", flush=True)
 
+        # בדיקת סניטי: משווים נקודת עוגן לנקודה מוסטית במרחב ובגובה
         shifted = coords[0] + np.array([0.2, 0.2, 100.0])
         sample_df = self.build_catboost_features(
             {
