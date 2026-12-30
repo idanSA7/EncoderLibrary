@@ -4,8 +4,9 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-BASE_DIR = Path(__file__).resolve().parent
-CLUSTERED_CSV = BASE_DIR / "amdar_delta_clustered.csv"
+SERVICE_ROOT = Path(__file__).resolve().parents[2]
+ARTIFACTS_DIR = SERVICE_ROOT / "data" / "artifacts"
+CLUSTERED_CSV = ARTIFACTS_DIR / "amdar_delta_clustered.csv"
 
 DELTA_COLS = ["delta_temp_c", "delta_u_wind", "delta_v_wind"]
 SAMPLE_COLS = [
@@ -49,7 +50,8 @@ def main() -> None:
       print(f"  {col}: std is 0 or NaN", flush=True)
       continue
     z = (s - s.mean()) / std
-    outliers = df.loc[z.abs() > 3.0, ["timestamp", "lat", "lon", "alt", col]]
+    outlier_cols = [c for c in ["timestamp", "lat", "lon", "alt"] if c in df.columns] + [col]
+    outliers = df.loc[z.abs() > 3.0, outlier_cols]
     print(f"  {col}: {len(outliers)} rows with |z| > 3", flush=True)
     if len(outliers) > 0:
       print(outliers.head(5).to_string(index=False), flush=True)

@@ -47,10 +47,15 @@ class SpatialDeltaPipeline:
     # מאתחל את כל רכיבי הפייפליין (קאש, לקוח API, טוען AMDAR, מחשב דלתא וקלאסטרינג)
     def __init__(self, config: PipelineConfig) -> None:
         self.config = config
+        # שימוש ב-[open_meteo_client.py]: פותח מנהל קאש לנתוני מזג אוויר שמורים
         self.cache_store = UpperWeatherCacheStore(config.cache_path)
+        # שימוש ב-[open_meteo_client.py]: יוצר לקוח שמביא נתונים חסרים מה-API דרך הקאש
         self.client = OpenMeteoUpperClient(self.cache_store)
+        # שימוש ב-[amdar_loader.py]: יוצר טוען CSV עם סף הגובה המקסימלי
         self.loader = AmdarCsvLoader(max_flight_alt_m=config.max_flight_alt_m)
+        # שימוש ב-[delta_calculator.py]: מחשב הפרשי טמפרטורה ורוח מול הלקוח
         self.delta_calc = DeltaCalculator(self.client)
+        # שימוש ב-[clusterer.py]: מנוע הקלאסטרינג של Mean Shift
         self.clusterer = FlightMeanShiftClusterer()
 
     # מסמן חריגים קיצוניים, מסנן אשכולות קטנים ומחשב מרכזי עוגנים וקואורדינטות ל-Kriging
@@ -68,6 +73,7 @@ class SpatialDeltaPipeline:
         valid = counts[counts >= self.config.min_cluster_size_for_anchors].index
         src = df_clean[df_clean["cluster"].isin(valid)] if len(valid) >= 2 else df_clean
 
+        # ממוצע לכל אשכול הופך ל"עוגן" אחד כדי להחליק רעש נקודתי לפני הקריגינג
         centers = src.groupby("cluster", as_index=False)[self.FEATURE_COLS].mean()
         coords = centers[["lat", "lon", "alt_clamped"]].to_numpy(dtype=float)
         return src, centers, coords
@@ -79,6 +85,7 @@ class SpatialDeltaPipeline:
         vars_by_key: dict[str, list[float]] = {"temp": [], "u": [], "v": []}
         for pt in coords:
             for key in ("temp", "u", "v"):
+                # שימוש ב-[interpolator.py]: שולף שונות חיזוי בכל נקודת עוגן לכיול הבנצ'מרק
                 _, var = models[key].predict(pt)
                 if np.isfinite(var) and var >= 0.0:
                     vars_by_key[key].append(float(var))
@@ -89,6 +96,7 @@ class SpatialDeltaPipeline:
             m = float(np.median(vals))
             return m if m > 1e-9 else 1.0
 
+        # שימוש ב-[uncertainty_estimator.py]: אורז את חציוני השונות לקונפיגורציית ייחוס קבועה
         return UncertaintyConfig(
             ref_var_temp=_med(vars_by_key["temp"]),
             ref_var_u=_med(vars_by_key["u"]),
@@ -113,6 +121,7 @@ class SpatialDeltaPipeline:
             "anchor_coords": coords,
             "cluster_centers": centers,
             **{f"kriging_{k}": v for k, v in models.items()},
+            # שימוש ב-[uncertainty_estimator.py]: שומר את ערכי הייחוס ב-bundle כדי שההסקה תשתמש באותה סקאלה
             "uncertainty_config": uncertainty_cfg.to_dict(),
             "config": self.config,
         }
@@ -131,6 +140,7 @@ class SpatialDeltaPipeline:
             pts = pts.reshape(1, -1)
 
         cfg_dict = bundle.get("uncertainty_config", {})
+        # שימוש ב-[uncertainty_estimator.py]: משחזר את הקונפיגורציה השמורה (עם fallback ל-1.0 אם חסר)
         unc_cfg = UncertaintyConfig(
             ref_var_temp=float(cfg_dict.get("ref_var_temp", 1.0)),
             ref_var_u=float(cfg_dict.get("ref_var_u", 1.0)),
@@ -142,6 +152,7 @@ class SpatialDeltaPipeline:
         )
 
         rows: list[dict[str, float]] = []
+        # שימוש ב-[interpolator.py]: טוען את שלושת מודלי הקריגינג השמורים מתוך ה-bundle
         m_temp: OrdinaryKriging = bundle["kriging_temp"]
         m_u: OrdinaryKriging = bundle["kriging_u"]
         m_v: OrdinaryKriging = bundle["kriging_v"]
@@ -150,6 +161,7 @@ class SpatialDeltaPipeline:
             p_t, v_t = m_temp.predict(pt)
             p_u, v_u = m_u.predict(pt)
             p_v, v_v = m_v.predict(pt)
+            # שימוש ב-[uncertainty_estimator.py]: ממיר את שלוש השונויות לאחוז אי-ודאות חסום (0..100)
             u_pct = float(variance_to_uncertainty_pct(v_t, v_u, v_v, unc_cfg))
             rows.append({
                 "kriging_delta_temp_c": float(p_t),
@@ -163,22 +175,29 @@ class SpatialDeltaPipeline:
 
         return pd.DataFrame(rows)
 
-    # מריץ מקצה לקצה את הטעינה, הדלתא, Mean Shift, אימון Kriging, השמירה ובדיקת סניטי
+    # מריץ מקצה לקצה את הטעינה, הדלתא, Mean Shift, אימון Kriging, השמירה
     def run(self) -> None:
+        # שימוש ב-[open_meteo_client.py]: טוען קאש קיים לפני קריאות API
         self.cache_store.load()
+        # שימוש ב-[amdar_loader.py]: קורא עד nrows שורות נקיות-פיזית מקובץ ה-AMDAR
         df_raw = self.loader.load(self.config.amdar_csv, nrows=self.config.nrows)
+        # שימוש ב-[delta_calculator.py]: מצמיד לכל טיסה את ערכי Open-Meteo והדלתא שלה
         df_delta = self.delta_calc.attach_deltas(df_raw)
+        # שימוש ב-[open_meteo_client.py]: שומר לקאש ערכים חדשים שהתווספו במהלך הריצה
         self.cache_store.save()
 
         if len(df_delta) < 2:
             raise RuntimeError("Not enough valid rows with API delta to run Mean Shift and Kriging.")
 
-        df_delta["cluster"] = self.clusterer.fit_predict(df_delta[self.FEATURE_COLS].to_numpy(dtype=float))
-        src, centers, coords = self._clean_anchors(df_delta)
+        # שימוש ב-[clusterer.py]: מחשב תווית אשכול לכל שורה לפי המטריצה המנורמלת
+        df_delta["cluster"] = self.clusterer.fit_predict(
+            df_delta[self.FEATURE_COLS].to_numpy(dtype=float)
+        )
+        _, centers, coords = self._clean_anchors(df_delta)
 
         targets = [("temp", "delta_temp_c"), ("u", "delta_u_wind"), ("v", "delta_v_wind")]
         models: dict[str, OrdinaryKriging] = {}
-        # מאמן מודל Kriging נפרד לכל יעד דלתא (טמפרטורה, u, v)
+        # שימוש ב-[interpolator.py]: מאמן מודל קריגינג נפרד לכל משתנה יעד על מרכזי העוגנים
         for key, col in targets:
             m = OrdinaryKriging()
             m.fit(coords, centers[col].to_numpy(dtype=float))
@@ -186,21 +205,3 @@ class SpatialDeltaPipeline:
 
         uncertainty_cfg = self._estimate_ref_variances(models, coords)
         self._save(df_delta, centers, coords, models, uncertainty_cfg)
-        print(f"Valid rows: {len(df_delta)} | Clean: {len(src)} | Anchors: {len(coords)}", flush=True)
-
-        # בדיקת סניטי: משווים נקודת עוגן לנקודה מוסטית במרחב ובגובה
-        shifted = coords[0] + np.array([0.2, 0.2, 100.0])
-        sample_df = self.build_catboost_features(
-            {
-                "kriging_temp": models["temp"],
-                "kriging_u": models["u"],
-                "kriging_v": models["v"],
-                "uncertainty_config": uncertainty_cfg.to_dict(),
-            },
-            np.vstack([coords[0], shifted]),
-        )
-        for col in targets:
-            key, delta_col = col
-            pred, var = models[key].predict(shifted)
-            print(f"  {delta_col} -> pred={pred:.4f}, var={var:.6f}", flush=True)
-        print(f"  uncertainty_pct (anchor vs shifted): {sample_df['uncertainty_pct'].round(2).tolist()}", flush=True)

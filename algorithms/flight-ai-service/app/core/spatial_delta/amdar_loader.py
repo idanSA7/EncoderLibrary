@@ -12,6 +12,8 @@ from app.core.spatial_delta.open_meteo_client import (
 
 MISSING_SENTINEL = -9999999.0
 REQUIRED_ROLES = ["lat", "lon", "alt", "temp", "wind_speed", "wind_dir"]
+HIGH_ALT_TEMP_THRESHOLD_M = 8000.0
+HIGH_ALT_MAX_TEMP_C = -15.0
 
 
 class AmdarCsvLoader:
@@ -116,6 +118,19 @@ class AmdarCsvLoader:
         out = out.loc[
             out["lat"].between(-90.0, 90.0) & out["lon"].between(-180.0, 180.0) & out["wind_speed"].ge(0.0)
         ].dropna(subset=[*REQUIRED_ROLES, "temp_c", "timestamp"]).copy()
+
+        # סינון חריגי טמפרטורה לא פיזיקליים בגובה שיוט (כמו 259 השורות שזוהו ב-AMDAR)
+        invalid_high_alt_temp = (
+            out["alt"].gt(HIGH_ALT_TEMP_THRESHOLD_M) & out["temp_c"].gt(HIGH_ALT_MAX_TEMP_C)
+        )
+        dropped_high_alt = int(invalid_high_alt_temp.sum())
+        if dropped_high_alt > 0:
+            out = out.loc[~invalid_high_alt_temp].copy()
+            print(
+                f"INFO: Filtered {dropped_high_alt} high-altitude AMDAR rows "
+                f"(alt > {HIGH_ALT_TEMP_THRESHOLD_M}m & temp_c > {HIGH_ALT_MAX_TEMP_C}C).",
+                flush=True,
+            )
 
         # הגבלת גובה ומיפוי לשכבת לחץ (hPa) עבור Open-Meteo
         out["alt_clamped"] = np.clip(out["alt"], 0.0, self.max_flight_alt_m)
