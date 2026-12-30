@@ -28,6 +28,7 @@ from PyQt5.QtWidgets import (
     QLabel,
     QMainWindow,
     QPushButton,
+    QSizePolicy,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -118,6 +119,7 @@ class VortexDeltaPipelineGUI(QMainWindow):
         self.scaled_data: np.ndarray | None = None
         self.shift_trajectories: list[np.ndarray] = []
         self.cbar = None
+        self.cax = None
         self._anim_lines = []
         self._anim_scatter = None
         self.used_synthetic = False
@@ -373,12 +375,18 @@ class VortexDeltaPipelineGUI(QMainWindow):
         )
         cp_layout.addWidget(self.log_box)
 
-        main_layout.addWidget(control_panel)
+        main_layout.addWidget(control_panel, stretch=0)
 
-        self.fig = Figure(facecolor="#ffffff")
+        self.fig = Figure(facecolor="#ffffff", constrained_layout=True)
         self.canvas = FigureCanvas(self.fig)
-        self.ax = self.fig.add_subplot(111)
-        main_layout.addWidget(self.canvas)
+        self.canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.canvas.setMinimumWidth(520)
+
+        gs = self.fig.add_gridspec(1, 2, width_ratios=[28, 1], wspace=0.05)
+        self.ax = self.fig.add_subplot(gs[0, 0])
+        self.cax = self.fig.add_subplot(gs[0, 1])
+
+        main_layout.addWidget(self.canvas, stretch=1)
 
         self.anim_timer = QTimer(self)
         self.anim_timer.timeout.connect(self._animate_mean_shift_frame)
@@ -392,13 +400,22 @@ class VortexDeltaPipelineGUI(QMainWindow):
     def _log(self, text: str) -> None:
         self.log_box.append(f"> {text}")
 
-    def _clear_colorbar(self) -> None:
-        if self.cbar is not None:
-            try:
-                self.cbar.remove()
-            except Exception:
-                pass
-            self.cbar = None
+    def _prepare_plot_axes(self, show_colorbar: bool) -> None:
+        self.ax.clear()
+        self.ax.set_box_aspect(None)
+        self.ax.set_aspect("auto")
+        if self.cax is not None:
+            self.cax.clear()
+            self.cax.set_visible(show_colorbar)
+        self.cbar = None
+
+    def _set_colorbar(self, mappable, label: str) -> None:
+        if self.cax is None:
+            return
+        self.cax.set_visible(True)
+        self.cbar = self.fig.colorbar(mappable, cax=self.cax)
+        self.cbar.set_label(label, color="#0f172a", fontweight="bold")
+        self.cbar.ax.tick_params(colors="#0f172a")
 
     def _style_light_axes(self, title: str, xlabel: str, ylabel: str) -> None:
         self.ax.set_facecolor("#f8fafc")
@@ -453,8 +470,7 @@ class VortexDeltaPipelineGUI(QMainWindow):
     def _plot_raw_deltas(self) -> None:
         assert self.df is not None
         target = self._current_target()
-        self.ax.clear()
-        self._clear_colorbar()
+        self._prepare_plot_axes(show_colorbar=True)
 
         clean = self.df.loc[~self.df["is_outlier"]]
         outliers = self.df.loc[self.df["is_outlier"]]
@@ -503,8 +519,7 @@ class VortexDeltaPipelineGUI(QMainWindow):
             f"1. AMDAR vs Open-Meteo ({target}) + Outliers", xlabel, ylabel
         )
         self.ax.legend(facecolor="#ffffff", edgecolor="#cbd5e1", labelcolor="#0f172a")
-        self.cbar = self.fig.colorbar(sc, ax=self.ax)
-        self.cbar.set_label(target, color="#0f172a", fontweight="bold")
+        self._set_colorbar(sc, target)
         self.canvas.draw_idle()
 
     def _next_step(self) -> None:
@@ -548,8 +563,7 @@ class VortexDeltaPipelineGUI(QMainWindow):
         target = self._current_target()
         t_idx = 3 + TARGET_COLS.index(target)
 
-        self.ax.clear()
-        self._clear_colorbar()
+        self._prepare_plot_axes(show_colorbar=True)
         sc = self.ax.scatter(
             self.scaled_data[:, 1],
             self.scaled_data[:, 0],
@@ -563,7 +577,7 @@ class VortexDeltaPipelineGUI(QMainWindow):
         self.ax.axhline(0, color="#64748b", linestyle=":", linewidth=1)
         self.ax.axvline(0, color="#64748b", linestyle=":", linewidth=1)
         self._style_light_axes("2. Scaled Clean Space (Z-Score)", "Z(lon)", "Z(lat)")
-        self.cbar = self.fig.colorbar(sc, ax=self.ax)
+        self._set_colorbar(sc, f"Z({target})")
         self.canvas.draw_idle()
         self._log(f"נורמליזציה בוצעה על {len(self.df_clean)} שורות נקיות.")
 
@@ -613,8 +627,7 @@ class VortexDeltaPipelineGUI(QMainWindow):
             return
 
         if self.anim_frame == 0:
-            self.ax.clear()
-            self._clear_colorbar()
+            self._prepare_plot_axes(show_colorbar=False)
             all_pts = np.vstack(self.shift_trajectories)
             self.ax.set_xlim(all_pts[:, 1].min() - 0.3, all_pts[:, 1].max() + 0.3)
             self.ax.set_ylim(all_pts[:, 0].min() - 0.3, all_pts[:, 0].max() + 0.3)
@@ -648,8 +661,7 @@ class VortexDeltaPipelineGUI(QMainWindow):
         assert self.df_clean is not None and self.anchors_df is not None
         target = self._current_target()
 
-        self.ax.clear()
-        self._clear_colorbar()
+        self._prepare_plot_axes(show_colorbar=True)
         bounds = self._compute_bounds(self.df_clean)
 
         x_clean, y_clean, xlabel, ylabel = self._project_xy(
@@ -696,7 +708,7 @@ class VortexDeltaPipelineGUI(QMainWindow):
 
         self._style_light_axes(f"4. Clean Anchor Points ({target})", xlabel, ylabel)
         self.ax.legend(facecolor="#ffffff", edgecolor="#cbd5e1", labelcolor="#0f172a")
-        self.cbar = self.fig.colorbar(sc, ax=self.ax)
+        self._set_colorbar(sc, target)
         self.canvas.draw_idle()
 
     def _toggle_variance_map(self) -> None:
@@ -741,8 +753,7 @@ class VortexDeltaPipelineGUI(QMainWindow):
 
         mode = self.mode_combo.currentText() if hasattr(self, "mode_combo") else ""
 
-        self.ax.clear()
-        self._clear_colorbar()
+        self._prepare_plot_axes(show_colorbar=True)
 
         if self.show_variance_map:
             grid_var = np.zeros_like(grid_lon, dtype=float)
@@ -814,8 +825,7 @@ class VortexDeltaPipelineGUI(QMainWindow):
 
         self._style_light_axes(title, xlabel, ylabel)
         self.ax.legend(facecolor="#ffffff", edgecolor="#cbd5e1", labelcolor="#0f172a")
-        self.cbar = self.fig.colorbar(cf, ax=self.ax)
-        self.cbar.set_label(cbar_label, color="#0f172a", fontweight="bold")
+        self._set_colorbar(cf, cbar_label)
         self.canvas.draw_idle()
 
         self._log(
