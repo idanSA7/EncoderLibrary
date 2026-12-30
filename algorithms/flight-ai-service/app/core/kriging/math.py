@@ -1,5 +1,5 @@
 import numpy as np
-from app.core.kriging.config import DEFAULT_KRIGING_CONFIG
+from app.core.kriging.config import DEFAULT_KRIGING_CONFIG, KrigingConfig
 
 VARIOGRAM_LINEAR_COEFF = 1.5
 VARIOGRAM_CUBIC_COEFF = 0.5
@@ -8,10 +8,27 @@ MIN_SAMPLES_FOR_VARIANCE = 2
 LAGRANGE_WEIGHT_CONSTRAINT = 1.0
 
 
+def scale_coords(
+    coords: np.ndarray,
+    config: KrigingConfig = DEFAULT_KRIGING_CONFIG,
+) -> np.ndarray:
+    arr = np.asarray(coords, dtype=float)
+    scales = np.array([config.lat_scale, config.lon_scale, config.alt_scale], dtype=float)
+    if arr.ndim == 1:
+        n = min(len(arr), len(scales))
+        scaled = arr.copy()
+        scaled[:n] = scaled[:n] / scales[:n]
+        return scaled
+    n = min(arr.shape[1], len(scales))
+    scaled = arr.copy()
+    scaled[:, :n] = scaled[:, :n] / scales[:n]
+    return scaled
+
+
 def spherical_variogram(
-        h: float,
-        a: float = DEFAULT_KRIGING_CONFIG.default_range_a,
-        c: float = DEFAULT_KRIGING_CONFIG.default_sill_c,
+    h: float,
+    a: float = DEFAULT_KRIGING_CONFIG.default_range_a,
+    c: float = DEFAULT_KRIGING_CONFIG.default_sill_c,
 ) -> float:
     if h <= 0.0:
         return 0.0
@@ -19,14 +36,15 @@ def spherical_variogram(
         return c
     else:
         return c * (
-                VARIOGRAM_LINEAR_COEFF * (h / a)
-                - VARIOGRAM_CUBIC_COEFF * ((h / a) ** VARIOGRAM_EXPONENT)
+            VARIOGRAM_LINEAR_COEFF * (h / a)
+            - VARIOGRAM_CUBIC_COEFF * ((h / a) ** VARIOGRAM_EXPONENT)
         )
 
 
 def calculate_sill(
-        known_deltas: np.ndarray,
-        default_sill: float = DEFAULT_KRIGING_CONFIG.default_sill_c,
+    known_deltas: np.ndarray,
+    default_sill: float = DEFAULT_KRIGING_CONFIG.default_sill_c,
+    config: KrigingConfig = DEFAULT_KRIGING_CONFIG,
 ) -> float:
     n_samples = len(known_deltas)
     if n_samples < MIN_SAMPLES_FOR_VARIANCE:
@@ -35,25 +53,33 @@ def calculate_sill(
     mean_delta = float(np.mean(known_deltas))
     sample_variance = float(np.sum((known_deltas - mean_delta) ** 2) / (n_samples - 1))
 
-    return max(sample_variance, DEFAULT_KRIGING_CONFIG.min_variance_floor)
+    return max(sample_variance, config.min_variance_floor)
 
 
-def euclidean_distance(known_coords: np.ndarray, row_idx: int, col_idx: int) -> float:
-    return float(np.linalg.norm(known_coords[row_idx] - known_coords[col_idx]))
+def euclidean_distance(
+    known_coords: np.ndarray,
+    row_idx: int,
+    col_idx: int,
+    config: KrigingConfig = DEFAULT_KRIGING_CONFIG,
+) -> float:
+    scaled = scale_coords(known_coords, config)
+    return float(np.linalg.norm(scaled[row_idx] - scaled[col_idx]))
 
 
 def build_kriging_matrix(
-        known_coords: np.ndarray,
-        a: float = DEFAULT_KRIGING_CONFIG.default_range_a,
-        c: float = DEFAULT_KRIGING_CONFIG.default_sill_c,
+    known_coords: np.ndarray,
+    a: float = DEFAULT_KRIGING_CONFIG.default_range_a,
+    c: float = DEFAULT_KRIGING_CONFIG.default_sill_c,
+    config: KrigingConfig = DEFAULT_KRIGING_CONFIG,
 ) -> np.ndarray:
-    n_samples = len(known_coords)
+    scaled_coords = scale_coords(known_coords, config)
+    n_samples = len(scaled_coords)
     kriging_matrix = np.zeros((n_samples + 1, n_samples + 1), dtype=float)
 
     for row_idx in range(n_samples):
         for col_idx in range(n_samples):
             if row_idx != col_idx:
-                dist = euclidean_distance(known_coords, row_idx, col_idx)
+                dist = float(np.linalg.norm(scaled_coords[row_idx] - scaled_coords[col_idx]))
                 kriging_matrix[row_idx, col_idx] = spherical_variogram(dist, a, c)
 
     for idx in range(n_samples):
@@ -64,34 +90,38 @@ def build_kriging_matrix(
 
 
 def build_kriging_vector(
-        known_coords: np.ndarray,
-        target_coord: np.ndarray,
-        a: float = DEFAULT_KRIGING_CONFIG.default_range_a,
-        c: float = DEFAULT_KRIGING_CONFIG.default_sill_c,
+    known_coords: np.ndarray,
+    target_coord: np.ndarray,
+    a: float = DEFAULT_KRIGING_CONFIG.default_range_a,
+    c: float = DEFAULT_KRIGING_CONFIG.default_sill_c,
+    config: KrigingConfig = DEFAULT_KRIGING_CONFIG,
 ) -> np.ndarray:
-    n_samples = len(known_coords)
+    scaled_known = scale_coords(known_coords, config)
+    scaled_target = scale_coords(target_coord, config)
+    n_samples = len(scaled_known)
     kriging_vector = np.zeros(n_samples + 1, dtype=float)
 
     for row_idx in range(n_samples):
-        dist = float(np.linalg.norm(known_coords[row_idx] - target_coord))
+        dist = float(np.linalg.norm(scaled_known[row_idx] - scaled_target))
         kriging_vector[row_idx] = spherical_variogram(dist, a, c)
 
     kriging_vector[n_samples] = LAGRANGE_WEIGHT_CONSTRAINT
     return kriging_vector
 
-#checking the math functions:
+
 def solve_kriging(
-        known_coords: np.ndarray,
-        known_deltas: np.ndarray,
-        target_coord: np.ndarray,
-        a: float = DEFAULT_KRIGING_CONFIG.default_range_a,
-        c: float | None = None,
+    known_coords: np.ndarray,
+    known_deltas: np.ndarray,
+    target_coord: np.ndarray,
+    a: float = DEFAULT_KRIGING_CONFIG.default_range_a,
+    c: float | None = None,
+    config: KrigingConfig = DEFAULT_KRIGING_CONFIG,
 ) -> tuple[float, float]:
     if c is None:
-        c = calculate_sill(known_deltas, DEFAULT_KRIGING_CONFIG.default_sill_c)
+        c = calculate_sill(known_deltas, config.default_sill_c, config)
 
-    kriging_matrix = build_kriging_matrix(known_coords, a, c)
-    kriging_vector = build_kriging_vector(known_coords, target_coord, a, c)
+    kriging_matrix = build_kriging_matrix(known_coords, a, c, config)
+    kriging_vector = build_kriging_vector(known_coords, target_coord, a, c, config)
     weights = np.linalg.solve(kriging_matrix, kriging_vector)
 
     n_samples = len(known_deltas)
@@ -102,6 +132,7 @@ def solve_kriging(
 
     return predicted_delta, max(kriging_variance, 0.0)
 
+
 if __name__ == "__main__":
     coords = np.array([
         [32.0, 34.8, 10.0],
@@ -111,13 +142,11 @@ if __name__ == "__main__":
     ])
     deltas = np.array([2.0, 4.0, 2.0, 4.0])
 
-    # Test 1: Exact sample point
     pred_exact, var_exact = solve_kriging(coords, deltas, coords[0])
     print("--- Test 1: Exact Sample Point ---")
     print(f"Expected: 2.0 | Predicted: {pred_exact:.4f}")
     print(f"Variance: {var_exact:.6f}\n")
 
-    # Test 2: Geometric center
     center_coord = np.array([32.2, 35.0, 10.0])
     pred_center, var_center = solve_kriging(coords, deltas, center_coord)
     print("--- Test 2: Center Point ---")
