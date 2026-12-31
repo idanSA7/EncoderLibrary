@@ -1,6 +1,6 @@
 import numpy as np
 from app.core.kriging import math as kriging
-from app.core.kriging.config import KrigingConfig, DEFAULT_KRIGING_CONFIG
+from app.core.kriging.config import DEFAULT_KRIGING_CONFIG, KrigingConfig
 
 
 class OrdinaryKriging:
@@ -30,6 +30,7 @@ class OrdinaryKriging:
             a=self.config.default_range_a,
             c=self._sill,
             config=self.config,
+            nugget=self.config.nugget,
         )
 
     def predict(self, target_coord: np.ndarray) -> tuple[float, float]:
@@ -42,15 +43,21 @@ class OrdinaryKriging:
             a=self.config.default_range_a,
             c=self._sill,
             config=self.config,
+            nugget=self.config.nugget,
         )
 
-        weights = np.linalg.solve(self._kriging_matrix, kriging_vector)
+        weights = kriging._solve_linear_system(self._kriging_matrix, kriging_vector)
 
         n_samples = len(self._deltas)
         sample_weights = weights[:n_samples]
 
         predicted_delta = float(np.sum(sample_weights * self._deltas))
         kriging_variance = float(np.sum(weights * kriging_vector))
+
+        if not np.isfinite(predicted_delta):
+            predicted_delta = float(np.mean(self._deltas)) if n_samples > 0 else 0.0
+        if not np.isfinite(kriging_variance):
+            kriging_variance = float(self._sill)
 
         return predicted_delta, max(kriging_variance, 0.0)
 

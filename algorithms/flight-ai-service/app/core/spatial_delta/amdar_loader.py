@@ -14,14 +14,21 @@ MISSING_SENTINEL = -9999999.0
 REQUIRED_ROLES = ["lat", "lon", "alt", "temp", "wind_speed", "wind_dir"]
 HIGH_ALT_TEMP_THRESHOLD_M = 8000.0
 HIGH_ALT_MAX_TEMP_C = -15.0
+CONUS_LAT_RANGE = (24.0, 50.0)
+CONUS_LON_RANGE = (-125.0, -66.0)
 
 
 class AmdarCsvLoader:
     """קריאת קובץ AMDAR, מיפוי עמודות, ניקוי יחידות ומיפוי לחץ."""
 
-    # מאתחל את ה-loader עם מגבלת הגובה המרבית לטיסה
-    def __init__(self, max_flight_alt_m: float = MAX_FLIGHT_ALT_M) -> None:
+    # מאתחל את ה-loader עם מגבלת הגובה המרבית לטיסה וסינון גיאוגרפי אופציונלי
+    def __init__(
+        self,
+        max_flight_alt_m: float = MAX_FLIGHT_ALT_M,
+        region_filter: str | None = None,
+    ) -> None:
         self.max_flight_alt_m = max_flight_alt_m
+        self.region_filter = region_filter
 
     # סורק את ה-header של ה-CSV, אוסף שמות עמודות ומחזיר את שורת תחילת הנתונים
     @staticmethod
@@ -118,6 +125,17 @@ class AmdarCsvLoader:
         out = out.loc[
             out["lat"].between(-90.0, 90.0) & out["lon"].between(-180.0, 180.0) & out["wind_speed"].ge(0.0)
         ].dropna(subset=[*REQUIRED_ROLES, "temp_c", "timestamp"]).copy()
+
+        # סינון גיאוגרפי אופציונלי לארצות הברית (CONUS)
+        if self.region_filter == "conus":
+            before_region = len(out)
+            out = out.loc[
+                out["lat"].between(*CONUS_LAT_RANGE) & out["lon"].between(*CONUS_LON_RANGE)
+            ].copy()
+            print(
+                f"INFO: Filtered AMDAR rows to CONUS: {len(out)}/{before_region} kept.",
+                flush=True,
+            )
 
         # סינון חריגי טמפרטורה לא פיזיקליים בגובה שיוט (כמו 259 השורות שזוהו ב-AMDAR)
         invalid_high_alt_temp = (

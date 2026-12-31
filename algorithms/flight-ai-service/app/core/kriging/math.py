@@ -32,13 +32,13 @@ def spherical_variogram(
 ) -> float:
     if h <= 0.0:
         return 0.0
-    elif h >= a:
+    if h >= a:
         return c
-    else:
-        return c * (
-            VARIOGRAM_LINEAR_COEFF * (h / a)
-            - VARIOGRAM_CUBIC_COEFF * ((h / a) ** VARIOGRAM_EXPONENT)
-        )
+    ratio = h / a
+    return c * (
+        VARIOGRAM_LINEAR_COEFF * ratio
+        - VARIOGRAM_CUBIC_COEFF * (ratio ** VARIOGRAM_EXPONENT)
+    )
 
 
 def calculate_sill(
@@ -46,12 +46,15 @@ def calculate_sill(
     default_sill: float = DEFAULT_KRIGING_CONFIG.default_sill_c,
     config: KrigingConfig = DEFAULT_KRIGING_CONFIG,
 ) -> float:
-    n_samples = len(known_deltas)
+    deltas = np.asarray(known_deltas, dtype=float)
+    n_samples = len(deltas)
     if n_samples < MIN_SAMPLES_FOR_VARIANCE:
         return default_sill
 
-    mean_delta = float(np.mean(known_deltas))
-    sample_variance = float(np.sum((known_deltas - mean_delta) ** 2) / (n_samples - 1))
+    mean_delta = float(np.mean(deltas))
+    sample_variance = float(np.sum((deltas - mean_delta) ** 2) / (n_samples - 1))
+    if not np.isfinite(sample_variance):
+        return default_sill
 
     return max(sample_variance, config.min_variance_floor)
 
@@ -71,14 +74,18 @@ def build_kriging_matrix(
     a: float = DEFAULT_KRIGING_CONFIG.default_range_a,
     c: float = DEFAULT_KRIGING_CONFIG.default_sill_c,
     config: KrigingConfig = DEFAULT_KRIGING_CONFIG,
+    nugget: float | None = None,
 ) -> np.ndarray:
     scaled_coords = scale_coords(known_coords, config)
     n_samples = len(scaled_coords)
+    eff_nugget = config.nugget if nugget is None else float(nugget)
     kriging_matrix = np.zeros((n_samples + 1, n_samples + 1), dtype=float)
 
     for row_idx in range(n_samples):
         for col_idx in range(n_samples):
-            if row_idx != col_idx:
+            if row_idx == col_idx:
+                kriging_matrix[row_idx, col_idx] = max(eff_nugget * c, 0.0)
+            else:
                 dist = float(np.linalg.norm(scaled_coords[row_idx] - scaled_coords[col_idx]))
                 kriging_matrix[row_idx, col_idx] = spherical_variogram(dist, a, c)
 
@@ -95,18 +102,35 @@ def build_kriging_vector(
     a: float = DEFAULT_KRIGING_CONFIG.default_range_a,
     c: float = DEFAULT_KRIGING_CONFIG.default_sill_c,
     config: KrigingConfig = DEFAULT_KRIGING_CONFIG,
+    nugget: float | None = None,
 ) -> np.ndarray:
     scaled_known = scale_coords(known_coords, config)
     scaled_target = scale_coords(target_coord, config)
     n_samples = len(scaled_known)
+    eff_nugget = config.nugget if nugget is None else float(nugget)
     kriging_vector = np.zeros(n_samples + 1, dtype=float)
 
     for row_idx in range(n_samples):
         dist = float(np.linalg.norm(scaled_known[row_idx] - scaled_target))
-        kriging_vector[row_idx] = spherical_variogram(dist, a, c)
+        kriging_vector[row_idx] = (
+            max(eff_nugget * c, 0.0)
+            if dist <= 1e-12
+            else spherical_variogram(dist, a, c)
+        )
 
     kriging_vector[n_samples] = LAGRANGE_WEIGHT_CONSTRAINT
     return kriging_vector
+
+
+def _solve_linear_system(matrix: np.ndarray, vector: np.ndarray) -> np.ndarray:
+    try:
+        weights = np.linalg.solve(matrix, vector)
+        if np.all(np.isfinite(weights)):
+            return weights
+    except np.linalg.LinAlgError:
+        pass
+    weights, _, _, _ = np.linalg.lstsq(matrix, vector, rcond=None)
+    return weights
 
 
 def solve_kriging(
@@ -117,18 +141,24 @@ def solve_kriging(
     c: float | None = None,
     config: KrigingConfig = DEFAULT_KRIGING_CONFIG,
 ) -> tuple[float, float]:
+    deltas = np.asarray(known_deltas, dtype=float)
     if c is None:
-        c = calculate_sill(known_deltas, config.default_sill_c, config)
+        c = calculate_sill(deltas, config.default_sill_c, config)
 
-    kriging_matrix = build_kriging_matrix(known_coords, a, c, config)
-    kriging_vector = build_kriging_vector(known_coords, target_coord, a, c, config)
-    weights = np.linalg.solve(kriging_matrix, kriging_vector)
+    kriging_matrix = build_kriging_matrix(known_coords, a, c, config, nugget=config.nugget)
+    kriging_vector = build_kriging_vector(known_coords, target_coord, a, c, config, nugget=config.nugget)
+    weights = _solve_linear_system(kriging_matrix, kriging_vector)
 
-    n_samples = len(known_deltas)
+    n_samples = len(deltas)
     sample_weights = weights[:n_samples]
 
-    predicted_delta = float(np.sum(sample_weights * known_deltas))
+    predicted_delta = float(np.sum(sample_weights * deltas))
     kriging_variance = float(np.sum(weights * kriging_vector))
+
+    if not np.isfinite(predicted_delta):
+        predicted_delta = float(np.mean(deltas)) if n_samples > 0 else 0.0
+    if not np.isfinite(kriging_variance):
+        kriging_variance = float(c)
 
     return predicted_delta, max(kriging_variance, 0.0)
 
