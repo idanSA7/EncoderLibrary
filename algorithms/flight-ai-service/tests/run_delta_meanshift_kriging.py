@@ -16,8 +16,10 @@ def main() -> None:
     config = PipelineConfig(
         amdar_csv=DATA_DIR / "raw" / "ukmo-metdb_amdars_20260104.csv",
         cache_path=DATA_DIR / "cache" / "weather_api_upper_cache.json",
-        out_csv=DATA_DIR / "artifacts" / "amdar_delta_clustered.csv",
-        models_path=DATA_DIR / "artifacts" / "kriging_models.pkl",
+        out_csv=DATA_DIR / "artifacts" / "amdar_delta_conus.csv",
+        models_path=DATA_DIR / "artifacts" / "kriging_models_conus.pkl",
+        nrows=2000,
+        region_filter="conus",
     )
     SpatialDeltaPipeline(config).run()
 

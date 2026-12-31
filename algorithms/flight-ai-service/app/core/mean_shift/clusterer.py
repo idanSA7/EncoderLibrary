@@ -21,17 +21,22 @@ class FlightMeanShiftClusterer:
         arr = np.asarray(data, dtype=np.float64)
         if arr.ndim == 1:
             arr = arr.reshape(-1, 1)
+        if arr.size > 0 and not np.isfinite(arr).all():
+            raise ValueError("FlightMeanShiftClusterer received non-finite values in input data.")
         return arr
 
-    def _apply_weights(self, scaled_data: np.ndarray) -> np.ndarray:
+    def _resolve_weights(self, n_cols: int) -> np.ndarray:
         weights = self.config.feature_weights
         if not weights:
-            return scaled_data
-        n_cols = scaled_data.shape[1]
-        if len(weights) == n_cols:
-            w = np.asarray(weights, dtype=np.float64)
-        else:
-            w = np.ones(n_cols, dtype=np.float64)
+            return np.ones(n_cols, dtype=np.float64)
+        if len(weights) != n_cols:
+            raise ValueError(
+                f"feature_weights length ({len(weights)}) does not match input columns ({n_cols})."
+            )
+        return np.asarray(weights, dtype=np.float64)
+
+    def _apply_weights(self, scaled_data: np.ndarray) -> np.ndarray:
+        w = self._resolve_weights(scaled_data.shape[1])
         return scaled_data * w
 
     def _estimate_bw(self, weighted_data: np.ndarray) -> float:
@@ -57,11 +62,16 @@ class FlightMeanShiftClusterer:
             self.bandwidth_ = None
             return np.array([], dtype=int)
 
+        w = self._resolve_weights(arr.shape[1])
         scaled_data = self.scaler.fit_transform(arr)
-        weighted_data = self._apply_weights(scaled_data)
+        weighted_data = scaled_data * w
         self.last_scaled_data = weighted_data
 
-        bandwidth = self.config.bandwidth if self.config.bandwidth is not None else self._estimate_bw(weighted_data)
+        bandwidth = (
+            self.config.bandwidth
+            if self.config.bandwidth is not None
+            else self._estimate_bw(weighted_data)
+        )
 
         best_labels: np.ndarray | None = None
         best_model: MeanShift | None = None
@@ -96,10 +106,6 @@ class FlightMeanShiftClusterer:
         self.bandwidth_ = best_bw
         self.scaled_cluster_centers_ = best_model.cluster_centers_
 
-        weights = self.config.feature_weights
-        if weights and len(weights) == arr.shape[1]:
-            unweighted_centers = self.scaled_cluster_centers_ / np.asarray(weights, dtype=np.float64)
-        else:
-            unweighted_centers = self.scaled_cluster_centers_
+        unweighted_centers = self.scaled_cluster_centers_ / w
         self.cluster_centers_ = self.scaler.inverse_transform(unweighted_centers)
         return best_labels

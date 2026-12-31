@@ -9,6 +9,7 @@ import pandas as pd
 
 from app.core.kriging.interpolator import OrdinaryKriging
 from app.core.mean_shift.clusterer import FlightMeanShiftClusterer
+from app.core.mean_shift.config import DEFAULT_MEAN_SHIFT_CONFIG, MeanShiftConfig
 from app.core.spatial_delta.amdar_loader import AmdarCsvLoader
 from app.core.spatial_delta.delta_calculator import DeltaCalculator
 from app.core.spatial_delta.open_meteo_client import (
@@ -34,12 +35,18 @@ class PipelineConfig:
     max_abs_delta_wind_ms: float = 25.0
     min_cluster_size_for_anchors: int = 2
     region_filter: str | None = None
+    cluster_weights: tuple[float, ...] = DEFAULT_MEAN_SHIFT_CONFIG.feature_weights
 
 
 class SpatialDeltaPipeline:
-    """חיבור Mean Shift, סימון חריגים, אימון Ordinary Kriging והכנת פלט ל-CatBoost."""
+    """חיבור Mean Shift (מיקום + מזג אוויר), סימון חריגים, אימון Ordinary Kriging והכנת פלט ל-CatBoost."""
 
-    FEATURE_COLS = [
+    CLUSTER_COLS = [
+        "lat", "lon", "alt_clamped",
+        "temp_c", "u_wind", "v_wind",
+    ]
+
+    SUMMARY_COLS = [
         "lat", "lon", "alt_clamped",
         "temp_c", "u_wind", "v_wind",
         "delta_temp_c", "delta_u_wind", "delta_v_wind",
@@ -54,7 +61,8 @@ class SpatialDeltaPipeline:
             region_filter=config.region_filter,
         )
         self.delta_calc = DeltaCalculator(self.client)
-        self.clusterer = FlightMeanShiftClusterer()
+        ms_cfg = MeanShiftConfig(feature_weights=config.cluster_weights)
+        self.clusterer = FlightMeanShiftClusterer(ms_cfg)
 
     def _clean_anchors(self, df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, np.ndarray]:
         clean_mask = (
@@ -69,20 +77,30 @@ class SpatialDeltaPipeline:
         valid = counts[counts >= self.config.min_cluster_size_for_anchors].index
         src = df_clean[df_clean["cluster"].isin(valid)] if len(valid) >= 2 else df_clean
 
-        centers = src.groupby("cluster", as_index=False)[self.FEATURE_COLS].mean()
+        centers = src.groupby("cluster", as_index=False)[self.SUMMARY_COLS].mean()
         coords = centers[["lat", "lon", "alt_clamped"]].to_numpy(dtype=float)
         return src, centers, coords
 
     @staticmethod
+    def _fit_kriging_for_points(coords: np.ndarray, deltas: np.ndarray) -> OrdinaryKriging:
+        model = OrdinaryKriging()
+        if len(coords) >= 2:
+            model.fit(coords, deltas)
+        elif len(coords) == 1:
+            dup_coords = np.vstack([coords, coords + np.array([1e-4, 1e-4, 1.0])])
+            dup_deltas = np.array([deltas[0], deltas[0]], dtype=float)
+            model.fit(dup_coords, dup_deltas)
+        return model
+
+    @staticmethod
     def _estimate_ref_variances(
-        models: dict[str, OrdinaryKriging],
+        global_models: dict[str, OrdinaryKriging],
         coords: np.ndarray,
         sample_coords: np.ndarray | None = None,
     ) -> UncertaintyConfig:
         """מחשב שונות ייחוס מבוססת-סביבה (ולא רק נקודות עוגן) כדי למנוע רוויה קבועה ב-100%."""
         eval_pts = coords
         if sample_coords is not None and len(sample_coords) > 0:
-            # דגימה מבוקרת של עד 256 נקודות מתוך הדאטה כדי לכייל מול סביבת חיזוי אמיתית
             step = max(1, len(sample_coords) // 256)
             sampled = np.asarray(sample_coords[::step], dtype=float)[:256]
             eval_pts = np.vstack([coords, sampled]) if len(coords) > 0 else sampled
@@ -90,16 +108,15 @@ class SpatialDeltaPipeline:
         vars_by_key: dict[str, list[float]] = {"temp": [], "u": [], "v": []}
         for pt in eval_pts:
             for key in ("temp", "u", "v"):
-                _, var = models[key].predict(pt)
+                _, var = global_models[key].predict(pt)
                 if np.isfinite(var) and var > 0.0:
                     vars_by_key[key].append(float(var))
 
         def _ref(key: str) -> float:
             vals = vars_by_key[key]
-            sill = float(getattr(models[key], "_sill", 1.0) or 1.0)
+            sill = float(getattr(global_models[key], "_sill", 1.0) or 1.0)
             if not vals:
                 return max(sill, 1e-3)
-            # חציון השונות בסביבת החיזוי, עם רצפה של 50% מה-sill למניעת רוויה ב-100%
             med = float(np.median(vals))
             ref = max(med, 0.5 * sill)
             return ref if np.isfinite(ref) and ref > 1e-9 else 1.0
@@ -115,7 +132,8 @@ class SpatialDeltaPipeline:
         df: pd.DataFrame,
         centers: pd.DataFrame,
         coords: np.ndarray,
-        models: dict[str, OrdinaryKriging],
+        global_models: dict[str, OrdinaryKriging],
+        cluster_models: dict[int, dict[str, OrdinaryKriging]],
         uncertainty_cfg: UncertaintyConfig,
     ) -> None:
         self.config.out_csv.parent.mkdir(parents=True, exist_ok=True)
@@ -123,10 +141,14 @@ class SpatialDeltaPipeline:
         df.to_csv(self.config.out_csv, index=False)
 
         bundle: dict[str, Any] = {
-            "feature_cols": self.FEATURE_COLS,
+            "feature_cols": self.CLUSTER_COLS,
+            "summary_cols": self.SUMMARY_COLS,
             "anchor_coords": coords,
             "cluster_centers": centers,
-            **{f"kriging_{k}": v for k, v in models.items()},
+            "cluster_scaler": self.clusterer.scaler,
+            "cluster_weights": np.asarray(self.config.cluster_weights, dtype=float),
+            "cluster_models": cluster_models,
+            **{f"kriging_{k}": v for k, v in global_models.items()},
             "uncertainty_config": uncertainty_cfg.to_dict(),
             "config": self.config,
         }
@@ -134,14 +156,58 @@ class SpatialDeltaPipeline:
             pickle.dump(bundle, f)
 
     @staticmethod
+    def _match_cluster_id(
+        bundle: dict[str, Any],
+        query_vec: np.ndarray,
+    ) -> int | None:
+        centers: pd.DataFrame | None = bundle.get("cluster_centers")
+        scaler = bundle.get("cluster_scaler")
+        weights = bundle.get("cluster_weights")
+        cluster_models: dict[int, dict[str, OrdinaryKriging]] = bundle.get("cluster_models", {})
+
+        if centers is None or scaler is None or not cluster_models:
+            return None
+
+        cols = [c for c in SpatialDeltaPipeline.CLUSTER_COLS if c in centers.columns]
+        if len(cols) != len(SpatialDeltaPipeline.CLUSTER_COLS) or "cluster" not in centers.columns:
+            return None
+
+        center_mat = centers[cols].to_numpy(dtype=float)
+        scaled_centers = scaler.transform(center_mat)
+        scaled_query = scaler.transform(query_vec.reshape(1, -1))
+
+        if weights is not None and len(weights) == len(cols):
+            w = np.asarray(weights, dtype=float)
+            scaled_centers = scaled_centers * w
+            scaled_query = scaled_query * w
+
+        dists = np.linalg.norm(scaled_centers - scaled_query, axis=1)
+        order = np.argsort(dists)
+        for idx in order:
+            cid = int(centers.iloc[int(idx)]["cluster"])
+            if cid in cluster_models:
+                return cid
+        return None
+
+    @staticmethod
     def build_catboost_features(
         bundle: dict[str, Any],
         coords: np.ndarray,
+        weather_forecast: np.ndarray | None = None,
     ) -> pd.DataFrame:
-        """מייצר DataFrame של פיצ'רים ל-CatBoost: דלתאות חזויות + שונויות + אחוז אי-ודאות."""
+        """מייצר DataFrame של פיצ'רים ל-CatBoost: שיוך לאשכול (מיקום+מזג אוויר) + קריגינג."""
         pts = np.asarray(coords, dtype=float)
         if pts.ndim == 1:
             pts = pts.reshape(1, -1)
+
+        if weather_forecast is not None:
+            wx = np.asarray(weather_forecast, dtype=float)
+            if wx.ndim == 1:
+                wx = wx.reshape(1, -1)
+            if len(wx) != len(pts):
+                raise ValueError("weather_forecast length must match coords length.")
+        else:
+            wx = None
 
         cfg_dict = bundle.get("uncertainty_config", {})
         unc_cfg = UncertaintyConfig(
@@ -154,15 +220,25 @@ class SpatialDeltaPipeline:
             cap_pct=float(cfg_dict.get("cap_pct", 100.0)),
         )
 
-        m_temp: OrdinaryKriging = bundle["kriging_temp"]
-        m_u: OrdinaryKriging = bundle["kriging_u"]
-        m_v: OrdinaryKriging = bundle["kriging_v"]
+        global_models = {
+            "temp": bundle["kriging_temp"],
+            "u": bundle["kriging_u"],
+            "v": bundle["kriging_v"],
+        }
+        cluster_models: dict[int, dict[str, OrdinaryKriging]] = bundle.get("cluster_models", {})
 
         rows: list[dict[str, float]] = []
-        for pt in pts:
-            p_t, v_t = m_temp.predict(pt)
-            p_u, v_u = m_u.predict(pt)
-            p_v, v_v = m_v.predict(pt)
+        for i, pt in enumerate(pts):
+            chosen_models = global_models
+            if wx is not None:
+                query_vec = np.concatenate([pt[:3], wx[i, :3]])
+                cid = SpatialDeltaPipeline._match_cluster_id(bundle, query_vec)
+                if cid is not None and cid in cluster_models:
+                    chosen_models = cluster_models[cid]
+
+            p_t, v_t = chosen_models["temp"].predict(pt)
+            p_u, v_u = chosen_models["u"].predict(pt)
+            p_v, v_v = chosen_models["v"].predict(pt)
             u_pct = float(variance_to_uncertainty_pct(v_t, v_u, v_v, unc_cfg))
             rows.append({
                 "kriging_delta_temp_c": float(p_t),
@@ -186,17 +262,29 @@ class SpatialDeltaPipeline:
             raise RuntimeError("Not enough valid rows with API delta to run Mean Shift and Kriging.")
 
         df_delta["cluster"] = self.clusterer.fit_predict(
-            df_delta[self.FEATURE_COLS].to_numpy(dtype=float)
+            df_delta[self.CLUSTER_COLS].to_numpy(dtype=float)
         )
-        _, centers, coords = self._clean_anchors(df_delta)
+        src, centers, coords = self._clean_anchors(df_delta)
 
         targets = [("temp", "delta_temp_c"), ("u", "delta_u_wind"), ("v", "delta_v_wind")]
-        models: dict[str, OrdinaryKriging] = {}
+        global_models: dict[str, OrdinaryKriging] = {}
         for key, col in targets:
-            m = OrdinaryKriging()
-            m.fit(coords, centers[col].to_numpy(dtype=float))
-            models[key] = m
+            global_models[key] = self._fit_kriging_for_points(
+                coords,
+                centers[col].to_numpy(dtype=float),
+            )
+
+        cluster_models: dict[int, dict[str, OrdinaryKriging]] = {}
+        for cid, grp in src.groupby("cluster"):
+            c_coords = grp[["lat", "lon", "alt_clamped"]].to_numpy(dtype=float)
+            c_models: dict[str, OrdinaryKriging] = {}
+            for key, col in targets:
+                c_models[key] = self._fit_kriging_for_points(
+                    c_coords,
+                    grp[col].to_numpy(dtype=float),
+                )
+            cluster_models[int(cid)] = c_models
 
         sample_coords = df_delta[["lat", "lon", "alt_clamped"]].to_numpy(dtype=float)
-        uncertainty_cfg = self._estimate_ref_variances(models, coords, sample_coords=sample_coords)
-        self._save(df_delta, centers, coords, models, uncertainty_cfg)
+        uncertainty_cfg = self._estimate_ref_variances(global_models, coords, sample_coords=sample_coords)
+        self._save(df_delta, centers, coords, global_models, cluster_models, uncertainty_cfg)
